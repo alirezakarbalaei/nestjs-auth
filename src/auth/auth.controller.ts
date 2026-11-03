@@ -15,8 +15,8 @@ export class AuthController {
 
   @Post('login')
   @HttpCode(HttpStatus.OK)
-  async login(dto: LoginDto): Promise<AuthResult> {
+  async login(@Body() dto: LoginDto): Promise<AuthResult> {
     return this.authService.login(dto);
   }
-  
+
 }
