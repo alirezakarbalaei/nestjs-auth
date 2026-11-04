@@ -1,106 +1,219 @@
-import { ConflictException, Injectable, UnauthorizedException } from "@nestjs/common";
-import { ConfigService } from "@nestjs/config";
+import {
+  ConflictException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import type { JwtSignOptions } from "@nestjs/jwt";
+import type { JwtSignOptions } from '@nestjs/jwt';
 import * as argon2 from 'argon2';
-import { UsersService, SafeUser } from "../users/users.service";
-import type { JwtPayload } from "./types/jwt-payload.types";
-import type { RegisterDto } from "./dto/register.dto";
-import type { LoginDto } from "./dto/login.dto";
+import { UsersService, SafeUser } from '../users/users.service';
+import type { JwtPayload } from './types/jwt-payload.type';
+import type { RegisterDto } from './dto/register.dto';
+import type { LoginDto } from './dto/login.dto';
+import { RefreshTokenDto } from './dto/refresh-token.dto';
 
 export type AuthResult = {
-    user: SafeUser;
-    accessToken: string;
-    refreshToken: string;
-}
+  user: SafeUser;
+  accessToken: string;
+  refreshToken: string;
+};
 
 @Injectable()
 export class AuthService {
-    constructor(
-        private readonly userService: UsersService,
-        private readonly jwtService: JwtService,
-        private readonly configService: ConfigService,
-    ) {}
+  constructor(
+    private readonly userService: UsersService,
+    private readonly jwtService: JwtService,
+    private readonly configService: ConfigService,
+  ) {}
 
-    private normalizeEmail(email: string): string {
-        return email.trim().toLowerCase();
+  private normalizeEmail(email: string): string {
+    return email.trim().toLowerCase();
+  }
+
+  private generateAccessToken(payload: JwtPayload): Promise<string> {
+    return this.jwtService.signAsync(payload, {
+      secret: this.configService.getOrThrow<string>('ACCESS_TOKEN_SECRET'),
+      expiresIn: this.configService.getOrThrow<string>(
+        'ACCESS_TOKEN_EXPIRES_IN',
+      ) as JwtSignOptions['expiresIn'],
+    });
+  }
+
+  private generateRefreshToken(payload: JwtPayload): Promise<string> {
+    return this.jwtService.signAsync(payload, {
+      secret: this.configService.getOrThrow<string>('REFRESH_TOKEN_SECRET'),
+      expiresIn: this.configService.getOrThrow<string>(
+        'REFRESH_TOKEN_EXPIRES_IN',
+      ) as JwtSignOptions['expiresIn'],
+    });
+  }
+
+  private async issueTokens(payload: JwtPayload): Promise<{
+    accessToken: string;
+    refreshToken: string;
+  }> {
+    const [accessToken, refreshToken] = await Promise.all([
+      this.generateAccessToken(payload),
+      this.generateRefreshToken(payload),
+    ]);
+    return { accessToken, refreshToken };
+  }
+
+  async register(dto: RegisterDto): Promise<AuthResult> {
+    const email = this.normalizeEmail(dto.email);
+    const existingUser = await this.userService.findByEmail(email);
+    if (existingUser) {
+      throw new ConflictException('An account with this email already exists');
+    }
+    const passwordHash = await argon2.hash(dto.password);
+    const user = await this.userService.createwithPassword({
+      name: dto.name,
+      email,
+      passwordHash,
+    });
+    const payload: JwtPayload = { sub: user.id, email: user.email };
+    const { accessToken, refreshToken } = await this.issueTokens(payload);
+
+    const refreshTokenHash = await argon2.hash(refreshToken);
+    await this.userService.updateRefreshTokenHash(user.id, refreshTokenHash);
+
+    return {
+      user: this.userService.toSafeUser(user),
+      accessToken,
+      refreshToken,
+    };
+  }
+
+  async login(dto: LoginDto): Promise<AuthResult> {
+    const email = this.normalizeEmail(dto.email);
+    const user = await this.userService.findByEmail(email);
+    if (!user || !user.passwordHash) {
+      throw new UnauthorizedException('Invalid email or password');
     }
 
-    private generateAccessToken(payload: JwtPayload): Promise<string> {
-        return this.jwtService.signAsync(payload,{
-            secret: this.configService.getOrThrow<string>('ACCESS_TOKEN_SECRET'),
-            expiresIn: this.configService.getOrThrow<string>('ACCESS_TOKEN_EXPIRES_IN') as JwtSignOptions['expiresIn'],
-        });
+    const isPasswordValid = await argon2.verify(
+      user.passwordHash,
+      dto.password,
+    );
+
+    if (!isPasswordValid) {
+      throw new UnauthorizedException('Invalid email or password');
     }
 
-    private generateRefreshToken(payload: JwtPayload): Promise<string> {
-        return this.jwtService.signAsync(payload, {
-            secret: this.configService.getOrThrow<string>('REFRESH_TOKEN_SECRET'),
-            expiresIn: this.configService.getOrThrow<string>('REFRESH_TOKEN_EXPIRES_IN') as JwtSignOptions['expiresIn'],
-        });
+    const payload: JwtPayload = { sub: user.id, email: user.email };
+    const { accessToken, refreshToken } = await this.issueTokens(payload);
+
+    const refreshTokenHash = await argon2.hash(refreshToken);
+    await this.userService.updateRefreshTokenHash(user.id, refreshTokenHash);
+
+    return {
+      user: this.userService.toSafeUser(user),
+      accessToken,
+      refreshToken,
+    };
+  }
+
+  async refresh(dto: RefreshTokenDto): Promise<AuthResult> {
+    let payload: JwtPayload;
+
+    try {
+      payload = await this.jwtService.verifyAsync<JwtPayload>(
+        dto.refreshToken,
+        {
+          secret: this.configService.getOrThrow<string>('REFRESH_TOKEN_SECRET'),
+        },
+      );
+    } catch (error) {
+      throw new UnauthorizedException('Invalid or expired token');
     }
 
-    private async issueTokens(payload: JwtPayload): Promise<{
-        accessToken: string;
-        refreshToken: string;
-    }> {
-        const [accessToken, refreshToken] = await Promise.all([
-            this.generateAccessToken(payload),
-            this.generateRefreshToken(payload),
-        ]);
-        return { accessToken, refreshToken }
+    const user = await this.userService.findById(payload.sub);
+    if (!user || !user.refreshTokenHash) {
+      throw new UnauthorizedException('Invalid or expired refresh token');
     }
 
-    async register(dto: RegisterDto): Promise<AuthResult> {
-        const email = this.normalizeEmail(dto.email);
-        const existingUser = await this.userService.findByEmail(email);
-        if(existingUser) {
-            throw new ConflictException('An account with this email already exists');
-        }
-        const passwordHash = await argon2.hash(dto.password);
-        const user = await this.userService.createwithPassword({
-            name: dto.name,
-            email,
-            passwordHash
-        });
-        const payload: JwtPayload = { sub: user.id, email: user.email };
-        const {accessToken, refreshToken} = await this.issueTokens(payload);
+    const isRefreshTokenValid = await argon2.verify(
+      user.refreshTokenHash,
+      dto.refreshToken,
+    );
 
-        const refreshTokenHash = await argon2.hash(refreshToken);
-        await this.userService.updateRefreshTokenHash(user.id, refreshTokenHash);
-
-        return {
-            user: this.userService.toSafeUser(user),
-            accessToken,
-            refreshToken
-        };
+    if (!isRefreshTokenValid) {
+      throw new UnauthorizedException('Invalid or expired refresh token');
     }
 
-    async login(dto: LoginDto): Promise<AuthResult> {
-        const email = this.normalizeEmail(dto.email);
-        const user = await this.userService.findByEmail(email);
-        if(!user || !user.passwordHash) {
-            throw new UnauthorizedException('Invalid email or password');
-        }
+    const newPayload: JwtPayload = { sub: user.id, email: user.email };
+    const { accessToken, refreshToken } = await this.issueTokens(newPayload);
 
-        const isPasswordValid = await argon2.verify(user.passwordHash, dto.password);
+    const refreshTokenHash = await argon2.hash(refreshToken);
+    await this.userService.updateRefreshTokenHash(user.id, refreshTokenHash);
 
-        if(!isPasswordValid) {
-            throw new UnauthorizedException('Invalid email or password');
-        }
+    return {
+      user: this.userService.toSafeUser(user),
+      accessToken,
+      refreshToken,
+    };
+  }
 
-        const payload: JwtPayload = { sub: user.id, email: user.email };
-        const { accessToken, refreshToken } = await this.issueTokens(payload);
+  async logout(userId: string): Promise<{ success: true }> {
+    await this.userService.clearRefreshTokenHash(userId);
+    return { success: true };
+  }
 
-        const refreshTokenHash = await argon2.hash(refreshToken);
-        await this.userService.updateRefreshTokenHash(user.id, refreshTokenHash);
-
-        return {
-            user: this.userService.toSafeUser(user),
-            accessToken,
-            refreshToken,
-        };
+  async getProfile(userId: string): Promise<SafeUser> {
+    const user = await this.userService.findById(userId);
+    if (!user) {
+      throw new UnauthorizedException('User no longer exists');
     }
 
+    return this.userService.toSafeUser(user);
+  }
 
+  async loginWithOAuthProfile(profile: {
+    email: string;
+    name: string;
+    avatarUrl?: string;
+    googleId?:string;
+    githubId?:string;
+  }): Promise<AuthResult> {
+    const email = this.normalizeEmail(profile.email);
+    let user = profile.googleId ? await this.userService.findByGoogleId(profile.googleId)
+    : undefined;
+
+    if(!user && profile.githubId){
+      user = await this.userService.findByGithubId(profile.githubId);
+    }
+
+    if(!user) {
+      user = await this.userService.findByEmail(email);
+    }
+
+    if(!user){
+      user = await this.userService.createOAuthUser({
+        name: profile.name,
+        email,
+        avatarUrl:profile.avatarUrl,
+        googleId: profile.googleId,
+        githubId: profile.githubId,
+      });
+    } else {
+      if(profile.googleId && !user.googleId){
+        await this.userService.linkGoogleId(user.id, profile.googleId);
+      }
+      if(profile.githubId && !user.githubId){
+        await this.userService.linkGithubId(user.id, profile.githubId)
+      }
+    }
+    const payload: JwtPayload = { sub: user.id, email: user.email};
+    const { accessToken, refreshToken} = await this.issueTokens(payload);
+    
+    const refreshTokenHash = await argon2.hash(refreshToken);
+    await this.userService.updateRefreshTokenHash(user.id, refreshTokenHash);
+
+    return {
+      user: this.userService.toSafeUser(user),
+      accessToken,
+      refreshToken,
+    };
+  }
 }
