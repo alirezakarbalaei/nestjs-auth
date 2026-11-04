@@ -37,7 +37,7 @@ export class GoogleAuthService {
 
     const params = new URLSearchParams({
       client_id: clientId,
-      redirect_url: callbackUrl,
+      redirect_uri: callbackUrl,
       response_type: 'code',
       scope: 'openid email profile',
       state,
@@ -57,7 +57,7 @@ export class GoogleAuthService {
       'GOOGLE_CALLBACK_URL',
     );
 
-    const response = await fetch('https://oauth2.googleapies.com/token', {
+    const response = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -84,7 +84,7 @@ export class GoogleAuthService {
 
   async fetchProfile(googleAccessToken: string): Promise<GoogleProfile> {
     const response = await fetch(
-        'https://www.googleapies.com/oauth2/v3/userinfo',
+        'https://www.googleapis.com/oauth2/v3/userinfo',
         {
             headers: {Authorization: `Bearer ${googleAccessToken}`},
         }
